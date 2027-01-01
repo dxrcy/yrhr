@@ -6,5 +6,7 @@ All data scraped from
 
 > Niche project!
 
+[Live here](https://dxrcy.dev/yrhr)
+
 ![Screenshot of visualizer](./screenshot.png)
 
