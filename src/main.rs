@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::{self, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -31,28 +32,10 @@ async fn main() -> Result<()> {
 
     sort_dates(&mut results);
 
-    print_section("RESULTS: ADDRESSES");
-    for (address, date) in &results {
-        println!(
-            "{}\t({}, {})\t{}",
-            date, address.lat, address.lon, address.line
-        );
-    }
-
-    let mut results_unique = results.clone();
-    remove_duplicate_dates(&mut results_unique);
-
-    print_section("RESULTS: DATES");
-    for (address, date) in &results_unique {
-        println!("{}\t{}", date, address.line);
-    }
-
-    print_section("RESULTS: MAP");
+    let mut map_bar = ProgressBar::new("4/4 Map", 1, 0);
     create_visualization(&results).with_context(|| "creating visualization")?;
-
-    print_hr();
-    println!();
-    println!();
+    map_bar.inc();
+    map_bar.finish();
 
     Ok(())
 }
@@ -98,16 +81,55 @@ fn create_visualization(results: &[(Address, NaiveDate)]) -> Result<()> {
     Ok(())
 }
 
-fn print_section(section: &str) {
-    println!();
-    print_hr();
-    println!(" {}", section);
+struct ProgressBar {
+    label: &'static str,
+    total: usize,
+    current: usize,
 }
-fn print_hr() {
-    print!("*****************");
-}
-fn print_label(label: &str) {
-    print!("\t{:10}: ", label);
+
+impl ProgressBar {
+    fn new(label: &'static str, total: usize, current: usize) -> Self {
+        let bar = Self {
+            label,
+            total,
+            current: current.min(total),
+        };
+        bar.draw();
+        bar
+    }
+
+    fn inc(&mut self) {
+        if self.current < self.total {
+            self.current += 1;
+        }
+        self.draw();
+    }
+
+    fn finish(&self) {
+        println!();
+    }
+
+    fn draw(&self) {
+        const BAR_WIDTH: usize = 30;
+        const LABEL_WIDTH: usize = 13;
+
+        let filled = if self.total == 0 {
+            0
+        } else {
+            self.current * BAR_WIDTH / self.total
+        };
+        let bar = format!(
+            "{}{}",
+            "#".repeat(filled),
+            "-".repeat(BAR_WIDTH - filled),
+        );
+        let count_width = self.total.to_string().len();
+        print!(
+            "\r{:<LABEL_WIDTH$} [{}] {:>count_width$}/{}",
+            self.label, bar, self.current, self.total
+        );
+        let _ = io::stdout().flush();
+    }
 }
 
 async fn get_regions(client: &Client) -> Result<Vec<(String, String)>> {
@@ -145,11 +167,9 @@ async fn get_region_address_searches(
     regions: &[(String, String)],
 ) -> Result<Vec<String>> {
     let mut searches = Vec::new();
+    let mut region_bar = ProgressBar::new("1/4 Regions", regions.len(), 0);
 
     for (name, url) in regions {
-        print_label("region");
-        println!("{}", name);
-
         let res = client
             .get(url)
             .send()
@@ -168,18 +188,19 @@ async fn get_region_address_searches(
             let label: String = element.text().collect();
             searches.push(format!("{} {}", label, name).to_lowercase());
         }
+
+        region_bar.inc();
     }
 
+    region_bar.finish();
     Ok(searches)
 }
 
 async fn fetch_searches(client: &Client) -> Result<Vec<String>> {
-    print_section("FINDING: REGIONS");
     let regions = get_regions(client)
         .await
         .with_context(|| "getting regions")?;
 
-    print_section("FINDING: ADDRESSES");
     get_region_address_searches(client, &regions)
         .await
         .with_context(|| "getting region address searches")
@@ -196,9 +217,8 @@ async fn load_or_fetch_addresses(
             save_cache(cache_path, cache)?;
         }
     } else {
-        print_section("LOADED: ADDRESSES");
-        print_label("cached");
-        println!("{} / {}", cache.address_results.len(), cache.searches.len());
+        let region_bar = ProgressBar::new("1/4 Regions", 1, 1);
+        region_bar.finish();
     }
 
     fetch_missing_addresses(client, cache_path, cache)
@@ -268,39 +288,29 @@ async fn fetch_missing_addresses(
         .cloned()
         .collect();
 
-    for (i, search) in pending.iter().enumerate() {
-        if i > 0 {
-            println!();
-        }
+    let mut address_bar = ProgressBar::new(
+        "2/4 Addresses",
+        cache.searches.len(),
+        cache.searches.len() - pending.len(),
+    );
 
-        print_label("search");
-        println!("{}", search);
-
+    for search in &pending {
         let address = get_address_id(client, search)
             .await
             .with_context(|| "getting address id")?;
-
-        match &address {
-            Some(address) => {
-                print_label("address");
-                println!("{}", address.line);
-                print_label("id");
-                println!("{}", address.id);
-            }
-            None => {
-                print_label("FAILED");
-                println!("address not found");
-            }
-        }
 
         cache.address_results.push(AddressResult {
             search: search.clone(),
             address,
         });
 
+        // Persist after every fetch so an interrupted run can resume where it
+        // left off, and failed lookups are not retried.
         save_cache(cache_path, cache)?;
+        address_bar.inc();
     }
 
+    address_bar.finish();
     Ok(())
 }
 
@@ -312,14 +322,6 @@ async fn load_or_fetch_dates(
 ) -> Result<Vec<(Address, NaiveDate)>> {
     let unique_address_ids: HashSet<&str> =
         addresses.iter().map(|address| address.id.as_str()).collect();
-
-    if cache.date_results.is_empty() {
-        print_section("FINDING: DATES");
-    } else {
-        print_section("LOADED: DATES");
-        print_label("cached");
-        println!("{} / {}", cache.date_results.len(), unique_address_ids.len());
-    }
 
     let completed: HashSet<String> = cache
         .date_results
@@ -335,28 +337,16 @@ async fn load_or_fetch_dates(
         })
         .collect();
 
-    for (i, address) in pending.iter().enumerate() {
-        if i > 0 {
-            println!();
-        }
+    let mut date_bar = ProgressBar::new(
+        "3/4 Dates",
+        unique_address_ids.len(),
+        unique_address_ids.len() - pending.len(),
+    );
 
-        print_label("address");
-        println!("{}", address.line);
-
+    for address in &pending {
         let date = get_pickup_date(client, &address.id)
             .await
             .with_context(|| "getting pickup date")?;
-
-        match date {
-            Some(date) => {
-                print_label("date");
-                println!("{}", date);
-            }
-            None => {
-                print_label("FAILED");
-                println!("pickup not available or not found");
-            }
-        }
 
         cache.date_results.push(DateResult {
             address_id: address.id.clone(),
@@ -364,7 +354,10 @@ async fn load_or_fetch_dates(
         });
 
         save_cache(cache_path, cache)?;
+        date_bar.inc();
     }
+
+    date_bar.finish();
 
     let dates_by_id: HashMap<&str, Option<NaiveDate>> = cache
         .date_results
@@ -417,11 +410,6 @@ struct DateResult {
 
 fn sort_dates(results: &mut Vec<(Address, NaiveDate)>) {
     results.sort_by_key(|(_, date)| *date);
-}
-
-fn remove_duplicate_dates(results: &mut Vec<(Address, NaiveDate)>) {
-    let mut dates = HashSet::<NaiveDate>::new();
-    results.retain(|(_, date)| dates.insert(*date));
 }
 
 async fn get_address_id(client: &Client, search: &str) -> Result<Option<Address>> {
