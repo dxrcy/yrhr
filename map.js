@@ -7,6 +7,9 @@ const map = L.map("map", { preferCanvas: true }).setView([-37.81, 145.7], 10);
 
 map.createPane("points");
 map.getPane("points").style.zIndex = 450;
+map.createPane("labels");
+map.getPane("labels").style.zIndex = 460;
+map.getPane("labels").style.pointerEvents = "none";
 
 L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
     attribution: "© OpenStreetMap contributors"
@@ -16,12 +19,16 @@ fetch("points.geojson")
     .then(r => r.json())
     .then(data => {
         let areaLayer = null;
+        let labelLayer = null;
 
         const updateAreas = maxDistance => {
-            const areas = buildVoronoiAreas(data.features, maxDistance);
+            const { areas, labels } = buildVoronoiAreas(data.features, maxDistance);
 
             if (areaLayer) {
                 areaLayer.remove();
+            }
+            if (labelLayer) {
+                labelLayer.remove();
             }
 
             areaLayer = L.geoJSON(areas, {
@@ -32,6 +39,19 @@ fetch("points.geojson")
                     fillOpacity: 0.35,
                 }),
             }).addTo(map);
+
+            labelLayer = L.layerGroup(labels.map(({ lon, lat, label, color }) =>
+                L.marker([lat, lon], {
+                    icon: L.divIcon({
+                        className: "area-label-marker",
+                        html: `<span class="area-label" style="border-color:${color}">${label}</span>`,
+                        iconSize: [0, 0],
+                    }),
+                    interactive: false,
+                    keyboard: false,
+                    pane: "labels",
+                })
+            )).addTo(map);
         };
 
         updateAreas(MAX_DISTANCE_METERS);
@@ -83,7 +103,10 @@ function buildVoronoiAreas(features, maxDistance) {
     }
 
     if (points.length < 3 || maxDistance <= 0) {
-        return { type: "FeatureCollection", features: [] };
+        return {
+            areas: { type: "FeatureCollection", features: [] },
+            labels: [],
+        };
     }
 
     let minLon = Infinity, maxLon = -Infinity;
@@ -111,7 +134,10 @@ function buildVoronoiAreas(features, maxDistance) {
     const coords = points.map(point => project(point.lonLat));
     const hull = convexHull(coords);
     if (hull.length < 3) {
-        return { type: "FeatureCollection", features: [] };
+        return {
+            areas: { type: "FeatureCollection", features: [] },
+            labels: [],
+        };
     }
     if (polygonArea(hull) < 0) hull.reverse();
 
@@ -133,7 +159,38 @@ function buildVoronoiAreas(features, maxDistance) {
         maxY + pad,
     ]);
 
+    const parent = new Int32Array(points.length);
+    for (let i = 0; i < points.length; i++) parent[i] = i;
+
+    const find = x => {
+        while (parent[x] !== x) {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        return x;
+    };
+
+    const union = (a, b) => {
+        a = find(a);
+        b = find(b);
+        if (a !== b) parent[b] = a;
+    };
+
+    const maxNeighborDistanceSq = (2 * maxDistance) ** 2;
+    for (let i = 0; i < points.length; i++) {
+        for (const j of delaunay.neighbors(i)) {
+            if (j <= i || points[i].label !== points[j].label) continue;
+
+            const dx = coords[i][0] - coords[j][0];
+            const dy = coords[i][1] - coords[j][1];
+            if (dx * dx + dy * dy <= maxNeighborDistanceSq) {
+                union(i, j);
+            }
+        }
+    }
+
     const areaFeatures = [];
+    const cellInfo = new Array(points.length).fill(null);
 
     for (let i = 0; i < points.length; i++) {
         const cell = voronoi.cellPolygon(i);
@@ -145,7 +202,12 @@ function buildVoronoiAreas(features, maxDistance) {
         const disk = circlePolygon(coords[i], maxDistance);
         const clipped = clipPolygon(withinHull, disk);
         const ring = dedupeRing(clipped);
-        if (ring.length < 3 || Math.abs(polygonArea(ring)) < 0.01) continue;
+        if (ring.length < 3) continue;
+
+        const centroid = polygonCentroid(ring);
+        if (!centroid || centroid.area < 0.01) continue;
+
+        cellInfo[i] = centroid;
 
         const lonLatRing = ring.map(unproject);
         lonLatRing.push(lonLatRing[0]);
@@ -160,7 +222,77 @@ function buildVoronoiAreas(features, maxDistance) {
         });
     }
 
-    return { type: "FeatureCollection", features: areaFeatures };
+    const components = new Map();
+
+    for (let i = 0; i < points.length; i++) {
+        const info = cellInfo[i];
+        if (!info) continue;
+
+        const root = find(i);
+        let component = components.get(root);
+        if (!component) {
+            component = {
+                area: 0,
+                cx: 0,
+                cy: 0,
+                label: points[i].label,
+                color: points[i].color,
+            };
+            components.set(root, component);
+        }
+
+        component.area += info.area;
+        component.cx += info.centroid[0] * info.area;
+        component.cy += info.centroid[1] * info.area;
+    }
+
+    const labels = [];
+
+    for (const component of components.values()) {
+        if (component.area <= 0) continue;
+
+        const [lon, lat] = unproject([
+            component.cx / component.area,
+            component.cy / component.area,
+        ]);
+
+        labels.push({
+            lon,
+            lat,
+            label: component.label,
+            color: component.color,
+        });
+    }
+
+    return {
+        areas: { type: "FeatureCollection", features: areaFeatures },
+        labels,
+    };
+}
+
+function polygonCentroid(poly) {
+    let twiceArea = 0;
+    let cx = 0;
+    let cy = 0;
+
+    for (let i = 0; i < poly.length; i++) {
+        const [x1, y1] = poly[i];
+        const [x2, y2] = poly[(i + 1) % poly.length];
+        const cross = x1 * y2 - x2 * y1;
+        twiceArea += cross;
+        cx += (x1 + x2) * cross;
+        cy += (y1 + y2) * cross;
+    }
+
+    if (Math.abs(twiceArea) < 1e-12) return null;
+
+    return {
+        area: Math.abs(twiceArea) / 2,
+        centroid: [
+            cx / (3 * twiceArea),
+            cy / (3 * twiceArea),
+        ],
+    };
 }
 
 function circlePolygon([cx, cy], radius, segments = 48) {
