@@ -132,14 +132,6 @@ function buildVoronoiAreas(features, maxDistance) {
     ];
 
     const coords = points.map(point => project(point.lonLat));
-    const hull = convexHull(coords);
-    if (hull.length < 3) {
-        return {
-            areas: { type: "FeatureCollection", features: [] },
-            labels: [],
-        };
-    }
-    if (polygonArea(hull) < 0) hull.reverse();
 
     let minX = Infinity, maxX = -Infinity;
     let minY = Infinity, maxY = -Infinity;
@@ -150,7 +142,7 @@ function buildVoronoiAreas(features, maxDistance) {
         maxY = Math.max(maxY, y);
     }
 
-    const pad = maxDistance;
+    const pad = 2 * maxDistance;
     const delaunay = Delaunay.from(coords);
     const voronoi = delaunay.voronoi([
         minX - pad,
@@ -196,11 +188,8 @@ function buildVoronoiAreas(features, maxDistance) {
         const cell = voronoi.cellPolygon(i);
         if (!cell || cell.length < 4) continue;
 
-        const withinHull = clipPolygon(cell.slice(0, -1), hull);
-        if (withinHull.length < 3) continue;
-
         const disk = circlePolygon(coords[i], maxDistance);
-        const clipped = clipPolygon(withinHull, disk);
+        const clipped = clipPolygon(cell.slice(0, -1), disk);
         const ring = dedupeRing(clipped);
         if (ring.length < 3) continue;
 
@@ -309,41 +298,6 @@ function circlePolygon([cx, cy], radius, segments = 48) {
     return ring;
 }
 
-function convexHull(points) {
-    const pts = points.slice().sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-    if (pts.length <= 1) return pts;
-
-    const cross = (o, a, b) =>
-        (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
-
-    const lower = [];
-    for (const p of pts) {
-        while (
-            lower.length >= 2 &&
-            cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0
-        ) {
-            lower.pop();
-        }
-        lower.push(p);
-    }
-
-    const upper = [];
-    for (let i = pts.length - 1; i >= 0; i--) {
-        const p = pts[i];
-        while (
-            upper.length >= 2 &&
-            cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0
-        ) {
-            upper.pop();
-        }
-        upper.push(p);
-    }
-
-    lower.pop();
-    upper.pop();
-    return lower.concat(upper);
-}
-
 function clipPolygon(subject, clip) {
     let output = subject;
 
@@ -414,18 +368,6 @@ function dedupeRing(ring) {
     }
 
     return out;
-}
-
-function polygonArea(poly) {
-    let area = 0;
-
-    for (let i = 0; i < poly.length; i++) {
-        const [x1, y1] = poly[i];
-        const [x2, y2] = poly[(i + 1) % poly.length];
-        area += x1 * y2 - x2 * y1;
-    }
-
-    return area / 2;
 }
 
 function addDistanceControl(initialDistance, onChange) {
