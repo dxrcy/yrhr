@@ -246,10 +246,8 @@ fn load_address_cache(path: &Path) -> Result<Option<AddressCache>> {
 }
 
 fn save_address_cache(path: &Path, cache: &AddressCache) -> Result<()> {
-    let json =
-        serde_json::to_string_pretty(cache).with_context(|| "serializing address cache")?;
-    write_atomic(path, &json)
-        .with_context(|| format!("writing address cache `{ADDRESS_CACHE}`"))
+    let json = serde_json::to_string_pretty(cache).with_context(|| "serializing address cache")?;
+    write_atomic(path, &json).with_context(|| format!("writing address cache `{ADDRESS_CACHE}`"))
 }
 
 fn write_atomic(path: &Path, contents: &str) -> Result<()> {
@@ -366,7 +364,6 @@ struct AddressCache {
     results: Vec<AddressResult>,
 }
 
-
 fn sort_dates(results: &mut Vec<(Address, NaiveDate)>) {
     results.sort_by_key(|(_, date)| *date);
 }
@@ -477,7 +474,7 @@ fn find_date_in_content(content: &str) -> Result<Option<NaiveDate>> {
         }
 
         match body_trimmed {
-            "Not available at this address" => (),
+            "Not available at this address" | "No service at this address" => (),
             _ => {
                 bail!("unexpected body for pickup date: {}", body_trimmed);
             }
@@ -490,7 +487,7 @@ fn find_date_in_content(content: &str) -> Result<Option<NaiveDate>> {
 }
 
 fn parse_pickup_date(string: &str) -> Option<NaiveDate> {
-    let formats = ["%d %B %Y", "%a %d/%m/%Y"];
+    let formats = ["%d %B %Y", "%a %d/%m/%Y", "%d/%m/%Y"];
     for format in formats {
         if let Ok(date) = NaiveDate::parse_from_str(string, format) {
             return Some(date);
