@@ -10,14 +10,29 @@ map.getPane("points").style.zIndex = 450;
 map.createPane("labels");
 map.getPane("labels").style.zIndex = 460;
 map.getPane("labels").style.pointerEvents = "none";
+map.createPane("border");
+map.getPane("border").style.zIndex = 440;
+map.getPane("border").style.pointerEvents = "none";
 
 L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
     attribution: "© OpenStreetMap contributors"
 }).addTo(map);
 
-fetch("points.geojson")
-    .then(r => r.json())
-    .then(data => {
+Promise.all([
+    fetch("points.geojson").then(r => r.json()),
+    fetch("shire.geojson").then(r => r.json()),
+]).then(([data, shire]) => {
+        const borderLayer = L.geoJSON(shire, {
+            pane: "border",
+            interactive: false,
+            style: {
+                color: "#222",
+                weight: 3,
+                opacity: 0.85,
+                fill: false,
+            },
+        }).addTo(map);
+
         let areaLayer = null;
         let labelLayer = null;
 
@@ -75,7 +90,7 @@ fetch("points.geojson")
             }
         }).addTo(map);
 
-        map.fitBounds(layer.getBounds(), {
+        map.fitBounds(borderLayer.getBounds(), {
             padding: [20, 20],
         });
 
