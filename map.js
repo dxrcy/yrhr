@@ -1,7 +1,9 @@
 import { Delaunay } from "https://cdn.jsdelivr.net/npm/d3-delaunay@6/+esm";
+import polygonClipping from "https://cdn.jsdelivr.net/npm/polygon-clipping@0.15.7/+esm";
 
 const MAX_DISTANCE_METERS = 2000;
 const DISTANCE_OPTIONS = [500, 1000, 2000, 3000, 5000];
+const BORDER_SIMPLIFY_TOLERANCE = 15;
 
 const map = L.map("map", { preferCanvas: true }).setView([-37.81, 145.7], 10);
 
@@ -22,83 +24,90 @@ Promise.all([
     fetch("points.geojson").then(r => r.json()),
     fetch("shire.geojson").then(r => r.json()),
 ]).then(([data, shire]) => {
-        const borderLayer = L.geoJSON(shire, {
-            pane: "border",
+    const borderLayer = L.geoJSON(shire, {
+        pane: "border",
+        interactive: false,
+        style: {
+            color: "#222",
+            weight: 3,
+            opacity: 0.6,
+            fill: false,
+        },
+    }).addTo(map);
+
+    const areaContext = createAreaContext(data.features, shire);
+    const areaCache = new Map();
+    let areaLayer = null;
+    let labelLayer = null;
+
+    const updateAreas = maxDistance => {
+        let result = areaCache.get(maxDistance);
+        if (!result) {
+            result = buildVoronoiAreas(areaContext, maxDistance);
+            areaCache.set(maxDistance, result);
+        }
+        const { areas, labels } = result;
+
+        if (areaLayer) {
+            areaLayer.remove();
+        }
+        if (labelLayer) {
+            labelLayer.remove();
+        }
+
+        areaLayer = L.geoJSON(areas, {
             interactive: false,
-            style: {
-                color: "#222",
-                weight: 3,
-                opacity: 0.85,
-                fill: false,
-            },
+            style: feature => ({
+                stroke: false,
+                fillColor: feature.properties.color,
+                fillOpacity: 0.35,
+            }),
         }).addTo(map);
 
-        let areaLayer = null;
-        let labelLayer = null;
-
-        const updateAreas = maxDistance => {
-            const { areas, labels } = buildVoronoiAreas(data.features, maxDistance);
-
-            if (areaLayer) {
-                areaLayer.remove();
-            }
-            if (labelLayer) {
-                labelLayer.remove();
-            }
-
-            areaLayer = L.geoJSON(areas, {
+        labelLayer = L.layerGroup(labels.map(({ lon, lat, label, color }) =>
+            L.marker([lat, lon], {
+                icon: L.divIcon({
+                    className: "area-label-marker",
+                    html: `<span class="area-label" style="border-color:${color}">${label}</span>`,
+                    iconSize: [0, 0],
+                }),
                 interactive: false,
-                style: feature => ({
-                    stroke: false,
-                    fillColor: feature.properties.color,
-                    fillOpacity: 0.35,
-                }),
-            }).addTo(map);
+                keyboard: false,
+                pane: "labels",
+            })
+        )).addTo(map);
+    };
 
-            labelLayer = L.layerGroup(labels.map(({ lon, lat, label, color }) =>
-                L.marker([lat, lon], {
-                    icon: L.divIcon({
-                        className: "area-label-marker",
-                        html: `<span class="area-label" style="border-color:${color}">${label}</span>`,
-                        iconSize: [0, 0],
-                    }),
-                    interactive: false,
-                    keyboard: false,
-                    pane: "labels",
-                })
-            )).addTo(map);
-        };
+    updateAreas(MAX_DISTANCE_METERS);
 
-        updateAreas(MAX_DISTANCE_METERS);
+    const layer = L.geoJSON(data, {
+        pointToLayer: (feature, latlng) =>
+            L.circleMarker(latlng, {
+                radius: 4,
+                fillOpacity: 0.8,
+                color: feature.properties.color,
+                label: feature.properties.label,
+                pane: "points",
+            }),
 
-        const layer = L.geoJSON(data, {
-            pointToLayer: (feature, latlng) =>
-                L.circleMarker(latlng, {
-                    radius: 4,
-                    fillOpacity: 0.8,
-                    color: feature.properties.color,
-                    label: feature.properties.label,
-                    pane: "points",
-                }),
+        onEachFeature: (feature, layer) => {
+            layer.bindTooltip(feature.properties.label, {
+                permanent: false,
+                direction: "top",
+                offset: [0, -6]
+            });
+        }
+    }).addTo(map);
 
-            onEachFeature: (feature, layer) => {
-                layer.bindTooltip(feature.properties.label, {
-                    permanent: false,
-                    direction: "top",
-                    offset: [0, -6]
-                });
-            }
-        }).addTo(map);
-
-        map.fitBounds(borderLayer.getBounds(), {
-            padding: [20, 20],
-        });
-
-        buildLegendFromData(data);
-        addDistanceControl(MAX_DISTANCE_METERS, updateAreas);
+    map.fitBounds(borderLayer.getBounds(), {
+        padding: [20, 20],
     });
 
-function buildVoronoiAreas(features, maxDistance) {
+    buildLegendFromData(data);
+    addDistanceControl(MAX_DISTANCE_METERS, updateAreas);
+});
+
+function createAreaContext(features, shire) {
     const seen = new Set();
     const points = [];
 
@@ -117,12 +126,7 @@ function buildVoronoiAreas(features, maxDistance) {
         });
     }
 
-    if (points.length < 3 || maxDistance <= 0) {
-        return {
-            areas: { type: "FeatureCollection", features: [] },
-            labels: [],
-        };
-    }
+    if (points.length < 3) return null;
 
     let minLon = Infinity, maxLon = -Infinity;
     let minLat = Infinity, maxLat = -Infinity;
@@ -157,7 +161,26 @@ function buildVoronoiAreas(features, maxDistance) {
         maxY = Math.max(maxY, y);
     }
 
-    const pad = 2 * maxDistance;
+    const shireGeometry = shire.type === "Feature" ? shire.geometry : shire;
+    const shireRings = shireGeometry.type === "Polygon"
+        ? [shireGeometry.coordinates[0]]
+        : shireGeometry.coordinates.map(polygon => polygon[0]);
+
+    const borderRings = shireRings.map(ring =>
+        closeRing(ring.map(([lon, lat]) => project([lon, lat])))
+    );
+    const clipBorder = borderRings.map(ring => [
+        simplifyClosedRing(ring, BORDER_SIMPLIFY_TOLERANCE),
+    ]);
+
+    const pointInside = coords.map(coord =>
+        borderRings.some(ring => pointInRing(coord, ring))
+    );
+    const pointBorderDistSq = coords.map(coord =>
+        Math.min(...borderRings.map(ring => distanceSqToRing(coord, ring)))
+    );
+
+    const pad = 2 * Math.max(...DISTANCE_OPTIONS);
     const delaunay = Delaunay.from(coords);
     const voronoi = delaunay.voronoi([
         minX - pad,
@@ -165,6 +188,123 @@ function buildVoronoiAreas(features, maxDistance) {
         maxX + pad,
         maxY + pad,
     ]);
+
+    return {
+        points,
+        coords,
+        unproject,
+        clipBorder,
+        pointInside,
+        pointBorderDistSq,
+        delaunay,
+        voronoi,
+    };
+}
+
+function buildVoronoiAreas(context, maxDistance) {
+    if (!context || maxDistance <= 0) {
+        return {
+            areas: { type: "FeatureCollection", features: [] },
+            labels: [],
+        };
+    }
+
+    const {
+        points,
+        coords,
+        unproject,
+        clipBorder,
+        pointInside,
+        pointBorderDistSq,
+        delaunay,
+        voronoi,
+    } = context;
+
+    const maxDistSq = maxDistance * maxDistance;
+    const areaFeatures = [];
+    const cellInfo = new Array(points.length).fill(null);
+
+    for (let i = 0; i < points.length; i++) {
+        const nearBorder = pointBorderDistSq[i] <= maxDistSq;
+        if (!nearBorder && !pointInside[i]) continue;
+
+        const cell = voronoi.cellPolygon(i);
+        if (!cell || cell.length < 4) continue;
+
+        const disk = circlePolygon(coords[i], maxDistance);
+        const ring = dedupeRing(clipPolygon(cell.slice(0, -1), disk));
+        if (ring.length < 3) continue;
+
+        if (!nearBorder) {
+            const info = polygonCentroid(ring);
+            if (!info || info.area < 0.01) continue;
+
+            cellInfo[i] = info;
+
+            const lonLatRing = ring.map(unproject);
+            lonLatRing.push(lonLatRing[0]);
+
+            areaFeatures.push({
+                type: "Feature",
+                geometry: { type: "Polygon", coordinates: [lonLatRing] },
+                properties: {
+                    color: points[i].color,
+                    label: points[i].label,
+                },
+            });
+            continue;
+        }
+
+        const closedRing = ring.slice();
+        closedRing.push(closedRing[0]);
+
+        const intersection = polygonClipping.intersection(
+            [[closedRing]],
+            clipBorder,
+        );
+        if (intersection.length === 0) continue;
+
+        let totalArea = 0;
+        let cx = 0;
+        let cy = 0;
+        const lonLatMulti = [];
+
+        for (const polygon of intersection) {
+            const lonLatRings = [];
+
+            for (let r = 0; r < polygon.length; r++) {
+                const sourceRing = polygon[r];
+                lonLatRings.push(sourceRing.map(([x, y]) => unproject([x, y])));
+
+                if (r === 0) {
+                    const info = polygonCentroid(sourceRing);
+                    if (info) {
+                        totalArea += info.area;
+                        cx += info.centroid[0] * info.area;
+                        cy += info.centroid[1] * info.area;
+                    }
+                }
+            }
+
+            lonLatMulti.push(lonLatRings);
+        }
+
+        if (totalArea < 0.01) continue;
+
+        cellInfo[i] = {
+            area: totalArea,
+            centroid: [cx / totalArea, cy / totalArea],
+        };
+
+        areaFeatures.push({
+            type: "Feature",
+            geometry: { type: "MultiPolygon", coordinates: lonLatMulti },
+            properties: {
+                color: points[i].color,
+                label: points[i].label,
+            },
+        });
+    }
 
     const parent = new Int32Array(points.length);
     for (let i = 0; i < points.length; i++) parent[i] = i;
@@ -185,8 +325,16 @@ function buildVoronoiAreas(features, maxDistance) {
 
     const maxNeighborDistanceSq = (2 * maxDistance) ** 2;
     for (let i = 0; i < points.length; i++) {
+        if (!cellInfo[i]) continue;
+
         for (const j of delaunay.neighbors(i)) {
-            if (j <= i || points[i].label !== points[j].label) continue;
+            if (
+                j <= i ||
+                !cellInfo[j] ||
+                points[i].label !== points[j].label
+            ) {
+                continue;
+            }
 
             const dx = coords[i][0] - coords[j][0];
             const dy = coords[i][1] - coords[j][1];
@@ -194,36 +342,6 @@ function buildVoronoiAreas(features, maxDistance) {
                 union(i, j);
             }
         }
-    }
-
-    const areaFeatures = [];
-    const cellInfo = new Array(points.length).fill(null);
-
-    for (let i = 0; i < points.length; i++) {
-        const cell = voronoi.cellPolygon(i);
-        if (!cell || cell.length < 4) continue;
-
-        const disk = circlePolygon(coords[i], maxDistance);
-        const clipped = clipPolygon(cell.slice(0, -1), disk);
-        const ring = dedupeRing(clipped);
-        if (ring.length < 3) continue;
-
-        const centroid = polygonCentroid(ring);
-        if (!centroid || centroid.area < 0.01) continue;
-
-        cellInfo[i] = centroid;
-
-        const lonLatRing = ring.map(unproject);
-        lonLatRing.push(lonLatRing[0]);
-
-        areaFeatures.push({
-            type: "Feature",
-            geometry: { type: "Polygon", coordinates: [lonLatRing] },
-            properties: {
-                color: points[i].color,
-                label: points[i].label,
-            },
-        });
     }
 
     const components = new Map();
@@ -271,31 +389,6 @@ function buildVoronoiAreas(features, maxDistance) {
     return {
         areas: { type: "FeatureCollection", features: areaFeatures },
         labels,
-    };
-}
-
-function polygonCentroid(poly) {
-    let twiceArea = 0;
-    let cx = 0;
-    let cy = 0;
-
-    for (let i = 0; i < poly.length; i++) {
-        const [x1, y1] = poly[i];
-        const [x2, y2] = poly[(i + 1) % poly.length];
-        const cross = x1 * y2 - x2 * y1;
-        twiceArea += cross;
-        cx += (x1 + x2) * cross;
-        cy += (y1 + y2) * cross;
-    }
-
-    if (Math.abs(twiceArea) < 1e-12) return null;
-
-    return {
-        area: Math.abs(twiceArea) / 2,
-        centroid: [
-            cx / (3 * twiceArea),
-            cy / (3 * twiceArea),
-        ],
     };
 }
 
@@ -383,6 +476,172 @@ function dedupeRing(ring) {
     }
 
     return out;
+}
+
+function polygonCentroid(poly) {
+    let twiceArea = 0;
+    let cx = 0;
+    let cy = 0;
+
+    for (let i = 0; i < poly.length; i++) {
+        const [x1, y1] = poly[i];
+        const [x2, y2] = poly[(i + 1) % poly.length];
+        const cross = x1 * y2 - x2 * y1;
+        twiceArea += cross;
+        cx += (x1 + x2) * cross;
+        cy += (y1 + y2) * cross;
+    }
+
+    if (Math.abs(twiceArea) < 1e-12) return null;
+
+    return {
+        area: Math.abs(twiceArea) / 2,
+        centroid: [
+            cx / (3 * twiceArea),
+            cy / (3 * twiceArea),
+        ],
+    };
+}
+
+function closeRing(ring) {
+    const out = ring.slice();
+    const first = out[0];
+    const last = out[out.length - 1];
+
+    if (first[0] !== last[0] || first[1] !== last[1]) {
+        out.push(first);
+    }
+
+    return out;
+}
+
+function pointInRing(point, ring) {
+    const [x, y] = point;
+    let inside = false;
+
+    for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+        const [xi, yi] = ring[i];
+        const [xj, yj] = ring[j];
+
+        if (
+            (yi > y) !== (yj > y) &&
+            x < ((xj - xi) * (y - yi)) / (yj - yi) + xi
+        ) {
+            inside = !inside;
+        }
+    }
+
+    return inside;
+}
+
+function distanceSqToRing(point, ring) {
+    let minDistSq = Infinity;
+
+    for (let i = 0; i < ring.length - 1; i++) {
+        const distSq = distanceSqToSegment(point, ring[i], ring[i + 1]);
+        if (distSq < minDistSq) minDistSq = distSq;
+    }
+
+    return minDistSq;
+}
+
+function distanceSqToSegment(point, a, b) {
+    const dx = b[0] - a[0];
+    const dy = b[1] - a[1];
+    const lengthSq = dx * dx + dy * dy;
+
+    let t = 0;
+    if (lengthSq > 0) {
+        t = ((point[0] - a[0]) * dx + (point[1] - a[1]) * dy) / lengthSq;
+        t = Math.max(0, Math.min(1, t));
+    }
+
+    const x = a[0] + t * dx;
+    const y = a[1] + t * dy;
+    return (point[0] - x) ** 2 + (point[1] - y) ** 2;
+}
+
+function simplifyClosedRing(ring, tolerance) {
+    const pts = ring.slice();
+    const first = pts[0];
+    const last = pts[pts.length - 1];
+
+    if (first[0] === last[0] && first[1] === last[1]) {
+        pts.pop();
+    }
+
+    if (pts.length <= 4) {
+        return closeRing(pts);
+    }
+
+    let splitIndex = 0;
+    let maxDistSq = -1;
+    for (let i = 1; i < pts.length; i++) {
+        const dx = pts[i][0] - pts[0][0];
+        const dy = pts[i][1] - pts[0][1];
+        const distSq = dx * dx + dy * dy;
+        if (distSq > maxDistSq) {
+            maxDistSq = distSq;
+            splitIndex = i;
+        }
+    }
+
+    const firstChain = simplifyPolyline(pts.slice(0, splitIndex + 1), tolerance);
+    const secondChain = simplifyPolyline(
+        pts.slice(splitIndex).concat([pts[0]]),
+        tolerance,
+    );
+
+    return firstChain.concat(secondChain.slice(1));
+}
+
+function simplifyPolyline(pts, tolerance) {
+    if (pts.length <= 2) return pts.slice();
+
+    const keep = new Uint8Array(pts.length);
+    keep[0] = 1;
+    keep[pts.length - 1] = 1;
+
+    const toleranceSq = tolerance * tolerance;
+    const stack = [[0, pts.length - 1]];
+
+    while (stack.length > 0) {
+        const [a, b] = stack.pop();
+        if (b <= a + 1) continue;
+
+        const [x1, y1] = pts[a];
+        const [x2, y2] = pts[b];
+        const dx = x2 - x1;
+        const dy = y2 - y1;
+        const lengthSq = dx * dx + dy * dy;
+
+        let maxDistSq = -1;
+        let maxIndex = -1;
+
+        for (let i = a + 1; i < b; i++) {
+            const [x0, y0] = pts[i];
+            let distSq;
+
+            if (lengthSq === 0) {
+                distSq = (x0 - x1) ** 2 + (y0 - y1) ** 2;
+            } else {
+                const cross = (x0 - x1) * dy - (y0 - y1) * dx;
+                distSq = (cross * cross) / lengthSq;
+            }
+
+            if (distSq > maxDistSq) {
+                maxDistSq = distSq;
+                maxIndex = i;
+            }
+        }
+
+        if (maxDistSq > toleranceSq) {
+            keep[maxIndex] = 1;
+            stack.push([a, maxIndex], [maxIndex, b]);
+        }
+    }
+
+    return pts.filter((_, i) => keep[i]);
 }
 
 function addDistanceControl(initialDistance, onChange) {
