@@ -6,21 +6,26 @@ use anyhow::{Context, Result, bail};
 use chrono::NaiveDate;
 use reqwest::Client;
 use scraper::{Html, Selector};
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 const USER_AGENT: &str = "curl/8.17.0";
 const TARGET_CATEGORY: &str = "Hard waste, bundled branches and metals";
-const ADDRESS_CACHE: &str = "addresses.json";
-const DATE_CACHE: &str = "dates.json";
+const CACHE: &str = "cache.json";
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let client = Client::builder().user_agent(USER_AGENT).build()?;
+    let cache_path = Path::new(CACHE);
 
-    let addresses = load_or_fetch_addresses(&client).await?;
+    if !cache_path.exists() {
+        save_cache(cache_path, &Cache::default())?;
+    }
 
-    let mut results = load_or_fetch_dates(&client, &addresses)
+    let mut cache = load_cache(cache_path)?;
+
+    let addresses = load_or_fetch_addresses(&client, cache_path, &mut cache).await?;
+
+    let mut results = load_or_fetch_dates(&client, cache_path, &addresses, &mut cache)
         .await
         .with_context(|| "getting address dates")?;
 
@@ -180,42 +185,28 @@ async fn fetch_searches(client: &Client) -> Result<Vec<String>> {
         .with_context(|| "getting region address searches")
 }
 
-async fn load_or_fetch_addresses(client: &Client) -> Result<Vec<Address>> {
-    let cache_path = Path::new(ADDRESS_CACHE);
-
-    let mut cache = match load_cache::<AddressCache>(cache_path)? {
-        Some(mut cache) => {
-            print_section("LOADED: ADDRESSES");
-            print_label("cached");
-            println!("{} / {}", cache.results.len(), cache.searches.len());
-
-            if cache.searches.is_empty() {
-                cache.searches = fetch_searches(client).await?;
-            }
-
-            cache
+async fn load_or_fetch_addresses(
+    client: &Client,
+    cache_path: &Path,
+    cache: &mut Cache,
+) -> Result<Vec<Address>> {
+    if cache.searches.is_empty() {
+        cache.searches = fetch_searches(client).await?;
+        if !cache.searches.is_empty() {
+            save_cache(cache_path, cache)?;
         }
-        None => {
-            let searches = fetch_searches(client).await?;
-            let cache = AddressCache {
-                searches,
-                results: Vec::new(),
-            };
+    } else {
+        print_section("LOADED: ADDRESSES");
+        print_label("cached");
+        println!("{} / {}", cache.address_results.len(), cache.searches.len());
+    }
 
-            if !cache.searches.is_empty() {
-                save_cache(cache_path, &cache)?;
-            }
-
-            cache
-        }
-    };
-
-    fetch_missing_addresses(client, cache_path, &mut cache)
+    fetch_missing_addresses(client, cache_path, cache)
         .await
         .with_context(|| "getting addresses")?;
 
     let addresses_by_search: HashMap<&str, Option<&Address>> = cache
-        .results
+        .address_results
         .iter()
         .map(|result| (result.search.as_str(), result.address.as_ref()))
         .collect();
@@ -233,20 +224,20 @@ async fn load_or_fetch_addresses(client: &Client) -> Result<Vec<Address>> {
     Ok(addresses)
 }
 
-fn load_cache<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+fn load_cache(path: &Path) -> Result<Cache> {
     if !path.exists() {
-        return Ok(None);
+        return Ok(Cache::default());
     }
 
     let text =
         fs::read_to_string(path).with_context(|| format!("reading cache `{}`", path.display()))?;
-    let cache: T = serde_json::from_str(&text)
+    let cache: Cache = serde_json::from_str(&text)
         .with_context(|| format!("parsing cache `{}`", path.display()))?;
 
-    Ok(Some(cache))
+    Ok(cache)
 }
 
-fn save_cache<T: Serialize>(path: &Path, cache: &T) -> Result<()> {
+fn save_cache(path: &Path, cache: &Cache) -> Result<()> {
     let json = serde_json::to_string_pretty(cache)
         .with_context(|| format!("serializing cache `{}`", path.display()))?;
     write_atomic(path, &json).with_context(|| format!("writing cache `{}`", path.display()))
@@ -262,10 +253,10 @@ fn write_atomic(path: &Path, contents: &str) -> Result<()> {
 async fn fetch_missing_addresses(
     client: &Client,
     cache_path: &Path,
-    cache: &mut AddressCache,
+    cache: &mut Cache,
 ) -> Result<()> {
     let completed: HashSet<String> = cache
-        .results
+        .address_results
         .iter()
         .map(|result| result.search.clone())
         .collect();
@@ -302,7 +293,7 @@ async fn fetch_missing_addresses(
             }
         }
 
-        cache.results.push(AddressResult {
+        cache.address_results.push(AddressResult {
             search: search.clone(),
             address,
         });
@@ -315,29 +306,23 @@ async fn fetch_missing_addresses(
 
 async fn load_or_fetch_dates(
     client: &Client,
+    cache_path: &Path,
     addresses: &[Address],
+    cache: &mut Cache,
 ) -> Result<Vec<(Address, NaiveDate)>> {
-    let cache_path = Path::new(DATE_CACHE);
     let unique_address_ids: HashSet<&str> =
         addresses.iter().map(|address| address.id.as_str()).collect();
 
-    let mut cache = match load_cache::<DateCache>(cache_path)? {
-        Some(cache) => {
-            print_section("LOADED: DATES");
-            print_label("cached");
-            println!("{} / {}", cache.results.len(), unique_address_ids.len());
-            cache
-        }
-        None => {
-            print_section("FINDING: DATES");
-            DateCache {
-                results: Vec::new(),
-            }
-        }
-    };
+    if cache.date_results.is_empty() {
+        print_section("FINDING: DATES");
+    } else {
+        print_section("LOADED: DATES");
+        print_label("cached");
+        println!("{} / {}", cache.date_results.len(), unique_address_ids.len());
+    }
 
     let completed: HashSet<String> = cache
-        .results
+        .date_results
         .iter()
         .map(|result| result.address_id.clone())
         .collect();
@@ -373,16 +358,16 @@ async fn load_or_fetch_dates(
             }
         }
 
-        cache.results.push(DateResult {
+        cache.date_results.push(DateResult {
             address_id: address.id.clone(),
             date,
         });
 
-        save_cache(cache_path, &cache)?;
+        save_cache(cache_path, cache)?;
     }
 
     let dates_by_id: HashMap<&str, Option<NaiveDate>> = cache
-        .results
+        .date_results
         .iter()
         .map(|result| (result.address_id.as_str(), result.date))
         .collect();
@@ -413,10 +398,14 @@ struct AddressResult {
     address: Option<Address>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct AddressCache {
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Cache {
+    #[serde(default)]
     searches: Vec<String>,
-    results: Vec<AddressResult>,
+    #[serde(default)]
+    address_results: Vec<AddressResult>,
+    #[serde(default)]
+    date_results: Vec<DateResult>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -424,11 +413,6 @@ struct DateResult {
     address_id: String,
     /// `None` means no pickup date was available for this address.
     date: Option<NaiveDate>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct DateCache {
-    results: Vec<DateResult>,
 }
 
 fn sort_dates(results: &mut Vec<(Address, NaiveDate)>) {

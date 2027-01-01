@@ -1,5 +1,4 @@
 /target
 
 /viz/points.geojson
-/addresses.json.tmp
-/dates.json.tmp
+/cache.json.tmp
