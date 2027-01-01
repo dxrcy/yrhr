@@ -1,4 +1,5 @@
-.legend {
+.legend,
+.distance-control {
     background: white;
     padding: 8px 10px;
     font-size: 13px;
@@ -6,6 +7,10 @@
     color: #333;
     border-radius: 4px;
     box-shadow: 0 0 6px rgba(0,0,0,0.2);
+}
+
+.distance-control select {
+    margin-left: 4px;
 }
 
 .legend-item {

@@ -1,6 +1,12 @@
 import { Delaunay } from "https://cdn.jsdelivr.net/npm/d3-delaunay@6/+esm";
 
+const MAX_DISTANCE_METERS = 2000;
+const DISTANCE_OPTIONS = [500, 1000, 2000, 3000, 5000];
+
 const map = L.map("map", { preferCanvas: true }).setView([-37.81, 145.7], 10);
+
+map.createPane("points");
+map.getPane("points").style.zIndex = 450;
 
 L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
     attribution: "© OpenStreetMap contributors"
@@ -9,16 +15,26 @@ L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
 fetch("points.geojson")
     .then(r => r.json())
     .then(data => {
-        const areas = buildVoronoiAreas(data.features);
+        let areaLayer = null;
 
-        L.geoJSON(areas, {
-            interactive: false,
-            style: feature => ({
-                stroke: false,
-                fillColor: feature.properties.color,
-                fillOpacity: 0.35,
-            }),
-        }).addTo(map);
+        const updateAreas = maxDistance => {
+            const areas = buildVoronoiAreas(data.features, maxDistance);
+
+            if (areaLayer) {
+                areaLayer.remove();
+            }
+
+            areaLayer = L.geoJSON(areas, {
+                interactive: false,
+                style: feature => ({
+                    stroke: false,
+                    fillColor: feature.properties.color,
+                    fillOpacity: 0.35,
+                }),
+            }).addTo(map);
+        };
+
+        updateAreas(MAX_DISTANCE_METERS);
 
         const layer = L.geoJSON(data, {
             pointToLayer: (feature, latlng) =>
@@ -27,6 +43,7 @@ fetch("points.geojson")
                     fillOpacity: 0.8,
                     color: feature.properties.color,
                     label: feature.properties.label,
+                    pane: "points",
                 }),
 
             onEachFeature: (feature, layer) => {
@@ -43,9 +60,10 @@ fetch("points.geojson")
         });
 
         buildLegendFromData(data);
+        addDistanceControl(MAX_DISTANCE_METERS, updateAreas);
     });
 
-function buildVoronoiAreas(features) {
+function buildVoronoiAreas(features, maxDistance) {
     const seen = new Set();
     const points = [];
 
@@ -58,39 +76,61 @@ function buildVoronoiAreas(features) {
         seen.add(key);
 
         points.push({
-            coords: [lon, lat],
+            lonLat: [lon, lat],
             color: feature.properties.color,
             label: feature.properties.label,
         });
     }
 
-    if (points.length < 3) {
+    if (points.length < 3 || maxDistance <= 0) {
         return { type: "FeatureCollection", features: [] };
     }
-
-    const coords = points.map(p => p.coords);
-    const hull = convexHull(coords);
-    if (hull.length < 3) {
-        return { type: "FeatureCollection", features: [] };
-    }
-    if (polygonArea(hull) < 0) hull.reverse();
 
     let minLon = Infinity, maxLon = -Infinity;
     let minLat = Infinity, maxLat = -Infinity;
-    for (const [lon, lat] of coords) {
+    for (const { lonLat: [lon, lat] } of points) {
         minLon = Math.min(minLon, lon);
         maxLon = Math.max(maxLon, lon);
         minLat = Math.min(minLat, lat);
         maxLat = Math.max(maxLat, lat);
     }
 
-    const pad = 0.01;
+    const lon0 = (minLon + maxLon) / 2;
+    const lat0 = (minLat + maxLat) / 2;
+    const xScale = 111320 * Math.cos(lat0 * Math.PI / 180);
+    const yScale = 111320;
+    const project = ([lon, lat]) => [
+        (lon - lon0) * xScale,
+        (lat - lat0) * yScale,
+    ];
+    const unproject = ([x, y]) => [
+        lon0 + x / xScale,
+        lat0 + y / yScale,
+    ];
+
+    const coords = points.map(point => project(point.lonLat));
+    const hull = convexHull(coords);
+    if (hull.length < 3) {
+        return { type: "FeatureCollection", features: [] };
+    }
+    if (polygonArea(hull) < 0) hull.reverse();
+
+    let minX = Infinity, maxX = -Infinity;
+    let minY = Infinity, maxY = -Infinity;
+    for (const [x, y] of coords) {
+        minX = Math.min(minX, x);
+        maxX = Math.max(maxX, x);
+        minY = Math.min(minY, y);
+        maxY = Math.max(maxY, y);
+    }
+
+    const pad = maxDistance;
     const delaunay = Delaunay.from(coords);
     const voronoi = delaunay.voronoi([
-        minLon - pad,
-        minLat - pad,
-        maxLon + pad,
-        maxLat + pad,
+        minX - pad,
+        minY - pad,
+        maxX + pad,
+        maxY + pad,
     ]);
 
     const areaFeatures = [];
@@ -99,14 +139,20 @@ function buildVoronoiAreas(features) {
         const cell = voronoi.cellPolygon(i);
         if (!cell || cell.length < 4) continue;
 
-        const clipped = clipPolygon(cell.slice(0, -1), hull);
-        const ring = dedupeRing(clipped);
-        if (ring.length < 3 || Math.abs(polygonArea(ring)) < 1e-12) continue;
+        const withinHull = clipPolygon(cell.slice(0, -1), hull);
+        if (withinHull.length < 3) continue;
 
-        ring.push(ring[0]);
+        const disk = circlePolygon(coords[i], maxDistance);
+        const clipped = clipPolygon(withinHull, disk);
+        const ring = dedupeRing(clipped);
+        if (ring.length < 3 || Math.abs(polygonArea(ring)) < 0.01) continue;
+
+        const lonLatRing = ring.map(unproject);
+        lonLatRing.push(lonLatRing[0]);
+
         areaFeatures.push({
             type: "Feature",
-            geometry: { type: "Polygon", coordinates: [ring] },
+            geometry: { type: "Polygon", coordinates: [lonLatRing] },
             properties: {
                 color: points[i].color,
                 label: points[i].label,
@@ -115,6 +161,20 @@ function buildVoronoiAreas(features) {
     }
 
     return { type: "FeatureCollection", features: areaFeatures };
+}
+
+function circlePolygon([cx, cy], radius, segments = 48) {
+    const ring = [];
+
+    for (let i = 0; i < segments; i++) {
+        const angle = (i / segments) * Math.PI * 2;
+        ring.push([
+            cx + radius * Math.cos(angle),
+            cy + radius * Math.sin(angle),
+        ]);
+    }
+
+    return ring;
 }
 
 function convexHull(points) {
@@ -203,8 +263,8 @@ function dedupeRing(ring) {
         const last = out[out.length - 1];
         if (
             !last ||
-            Math.abs(p[0] - last[0]) > 1e-12 ||
-            Math.abs(p[1] - last[1]) > 1e-12
+            Math.abs(p[0] - last[0]) > 1e-9 ||
+            Math.abs(p[1] - last[1]) > 1e-9
         ) {
             out.push(p);
         }
@@ -214,8 +274,8 @@ function dedupeRing(ring) {
         const first = out[0];
         const last = out[out.length - 1];
         if (
-            Math.abs(first[0] - last[0]) <= 1e-12 &&
-            Math.abs(first[1] - last[1]) <= 1e-12
+            Math.abs(first[0] - last[0]) <= 1e-9 &&
+            Math.abs(first[1] - last[1]) <= 1e-9
         ) {
             out.pop();
         }
@@ -234,6 +294,37 @@ function polygonArea(poly) {
     }
 
     return area / 2;
+}
+
+function addDistanceControl(initialDistance, onChange) {
+    const control = L.control({ position: "topright" });
+
+    control.onAdd = function () {
+        const div = L.DomUtil.create("div", "distance-control");
+        const label = L.DomUtil.create("label", "", div);
+        label.textContent = "Max distance";
+
+        const select = L.DomUtil.create("select", "", div);
+        for (const distance of DISTANCE_OPTIONS) {
+            const option = L.DomUtil.create("option", "", select);
+            option.value = String(distance);
+            option.textContent = distance >= 1000
+                ? `${distance / 1000} km`
+                : `${distance} m`;
+            if (distance === initialDistance) {
+                option.selected = true;
+            }
+        }
+
+        L.DomEvent.disableClickPropagation(div);
+        L.DomEvent.on(select, "change", () => {
+            onChange(Number(select.value));
+        });
+
+        return div;
+    };
+
+    control.addTo(map);
 }
 
 function buildLegendFromData(data) {
