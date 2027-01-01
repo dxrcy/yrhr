@@ -4,6 +4,10 @@ import polygonClipping from "https://cdn.jsdelivr.net/npm/polygon-clipping@0.15.
 const MAX_DISTANCE_METERS = 2000;
 const DISTANCE_OPTIONS = [500, 1000, 2000, 3000, 5000];
 const BORDER_SIMPLIFY_TOLERANCE = 15;
+const DOT_MIN_ZOOM = 11;
+const LABEL_MIN_ZOOM = 10;
+const AREA_FILL_OPACITY = 0.35;
+const DOT_FILL_OPACITY = 0.8;
 
 const map = L.map("map", { preferCanvas: true }).setView([-37.81, 145.7], 10);
 
@@ -15,6 +19,25 @@ map.getPane("labels").style.pointerEvents = "none";
 map.createPane("border");
 map.getPane("border").style.zIndex = 440;
 map.getPane("border").style.pointerEvents = "none";
+
+let areaLayer = null;
+
+function updateDetailVisibility() {
+    const zoom = map.getZoom();
+    const showDots = zoom >= DOT_MIN_ZOOM;
+    const showLabels = zoom >= LABEL_MIN_ZOOM;
+
+    map.getPane("labels").style.display = showLabels ? "" : "none";
+    map.getPane("points").style.display = showDots ? "" : "none";
+
+    if (areaLayer) {
+        areaLayer.setStyle({
+            fillOpacity: showDots ? AREA_FILL_OPACITY : DOT_FILL_OPACITY,
+        });
+    }
+}
+
+map.on("zoomend", updateDetailVisibility);
 
 L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
     attribution: "© OpenStreetMap contributors"
@@ -37,7 +60,6 @@ Promise.all([
 
     const areaContext = createAreaContext(data.features, shire);
     const areaCache = new Map();
-    let areaLayer = null;
     let labelLayer = null;
 
     const updateAreas = maxDistance => {
@@ -60,7 +82,7 @@ Promise.all([
             style: feature => ({
                 stroke: false,
                 fillColor: feature.properties.color,
-                fillOpacity: 0.35,
+                fillOpacity: AREA_FILL_OPACITY,
             }),
         }).addTo(map);
 
@@ -76,6 +98,8 @@ Promise.all([
                 pane: "labels",
             })
         )).addTo(map);
+
+        updateDetailVisibility();
     };
 
     updateAreas(MAX_DISTANCE_METERS);
@@ -84,7 +108,7 @@ Promise.all([
         pointToLayer: (feature, latlng) =>
             L.circleMarker(latlng, {
                 radius: 4,
-                fillOpacity: 0.8,
+                fillOpacity: DOT_FILL_OPACITY,
                 color: feature.properties.color,
                 label: feature.properties.label,
                 pane: "points",
