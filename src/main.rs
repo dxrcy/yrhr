@@ -1,30 +1,25 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use chrono::NaiveDate;
 use reqwest::Client;
 use scraper::{Html, Selector};
+use serde::{Deserialize, Serialize};
 
 const USER_AGENT: &str = "curl/8.17.0";
 const TARGET_CATEGORY: &str = "Hard waste, bundled branches and metals";
+const ADDRESS_CACHE: &str = "addresses.json";
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let client = Client::builder().user_agent(USER_AGENT).build()?;
 
-    print_section("FINDING: REGIONS");
-    let regions = get_regions(&client)
-        .await
-        .with_context(|| "getting regions")?;
-
-    print_section("FINDING: ADDRESSES");
-    let searches = get_region_address_searches(&client, &regions)
-        .await
-        .with_context(|| "getting region address searches")?;
+    let addresses = load_or_fetch_addresses(&client).await?;
 
     print_section("FINDING: DATES");
-    let mut results = get_address_dates(&client, &searches)
+    let mut results = get_address_dates(&client, &addresses)
         .await
         .with_context(|| "getting address dates")?;
 
@@ -172,11 +167,55 @@ async fn get_region_address_searches(
     Ok(searches)
 }
 
-async fn get_address_dates(
-    client: &Client,
-    searches: &[String],
-) -> Result<Vec<(Address, NaiveDate)>> {
-    let mut results = Vec::new();
+async fn load_or_fetch_addresses(client: &Client) -> Result<Vec<Address>> {
+    let cache_path = Path::new(ADDRESS_CACHE);
+
+    if cache_path.exists() {
+        let text = fs::read_to_string(cache_path)
+            .with_context(|| format!("reading address cache `{ADDRESS_CACHE}`"))?;
+        let addresses: Vec<Address> = serde_json::from_str(&text)
+            .with_context(|| format!("parsing address cache `{ADDRESS_CACHE}`"))?;
+
+        print_section("LOADED: ADDRESSES");
+        print_label("count");
+        println!("{}", addresses.len());
+
+        return Ok(addresses);
+    }
+
+    print_section("FINDING: REGIONS");
+    let regions = get_regions(client)
+        .await
+        .with_context(|| "getting regions")?;
+
+    print_section("FINDING: ADDRESSES");
+    let searches = get_region_address_searches(client, &regions)
+        .await
+        .with_context(|| "getting region address searches")?;
+
+    let addresses = get_addresses(client, &searches)
+        .await
+        .with_context(|| "getting addresses")?;
+
+    if !addresses.is_empty() {
+        let json = serde_json::to_string_pretty(&addresses)
+            .with_context(|| "serializing address cache")?;
+        write_atomic(cache_path, &json)
+            .with_context(|| format!("writing address cache `{ADDRESS_CACHE}`"))?;
+    }
+
+    Ok(addresses)
+}
+
+fn write_atomic(path: &Path, contents: &str) -> Result<()> {
+    let tmp_path = path.with_extension("json.tmp");
+    fs::write(&tmp_path, contents).with_context(|| "writing temporary cache file")?;
+    fs::rename(&tmp_path, path).with_context(|| "renaming temporary cache file")?;
+    Ok(())
+}
+
+async fn get_addresses(client: &Client, searches: &[String]) -> Result<Vec<Address>> {
+    let mut addresses = Vec::new();
 
     for (i, search) in searches.iter().enumerate() {
         if i > 0 {
@@ -186,7 +225,7 @@ async fn get_address_dates(
         print_label("search");
         println!("{}", search);
 
-        let Some(address) = get_address_id(&client, search)
+        let Some(address) = get_address_id(client, search)
             .await
             .with_context(|| "getting address id")?
         else {
@@ -200,7 +239,27 @@ async fn get_address_dates(
         print_label("id");
         println!("{}", address.id);
 
-        let Some(date) = get_pickup_date(&client, &address.id)
+        addresses.push(address);
+    }
+
+    Ok(addresses)
+}
+
+async fn get_address_dates(
+    client: &Client,
+    addresses: &[Address],
+) -> Result<Vec<(Address, NaiveDate)>> {
+    let mut results = Vec::new();
+
+    for (i, address) in addresses.iter().enumerate() {
+        if i > 0 {
+            println!();
+        }
+
+        print_label("address");
+        println!("{}", address.line);
+
+        let Some(date) = get_pickup_date(client, &address.id)
             .await
             .with_context(|| "getting pickup date")?
         else {
@@ -212,13 +271,13 @@ async fn get_address_dates(
         print_label("date");
         println!("{}", date);
 
-        results.push((address, date));
+        results.push((address.clone(), date));
     }
 
     Ok(results)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Address {
     id: String,
     line: String,
